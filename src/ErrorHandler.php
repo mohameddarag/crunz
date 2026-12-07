@@ -24,7 +24,6 @@ class ErrorHandler extends Singleton {
     protected $mailer;
 
     protected $delegateFatalErrors = false;
-    protected $managedError;
 
     /**
      * Catch Fatal Errors
@@ -44,6 +43,16 @@ class ErrorHandler extends Singleton {
     /**
      * Catch Fatal Errors
      *
+     * Registers a handler only to mirror non-fatal diagnostics (warnings/notices/
+     * deprecations) onto STDERR as they happen, so a closure that logs several
+     * diagnostics before ultimately failing still surfaces all of them in the
+     * composite STDERR captured by a failed event's report. For non-suppressed errors
+     * the handler returns false so PHP still populates error_get_last() for them exactly
+     * as if no handler were registered: that is what lets catchErrors() below
+     * independently log/email non-fatal diagnostics from a *successful* closure, where
+     * nothing else ever reads the child's STDERR. Errors suppressed via @ or
+     * error_reporting() are instead fully handled (return true) so they stay suppressed
+     * end-to-end, matching PHP's normal semantics.
      */
     public function set($delegateFatalErrors = false)
     {
@@ -56,24 +65,33 @@ class ErrorHandler extends Singleton {
 
     public function reportManagedError($type, $message, $file, $line)
     {
+        // A managed closure's own code could re-enable PHP's native diagnostic display/
+        // logging (e.g. via ini_set) before raising an error. Reassert both as disabled on
+        // every invocation so PHP's native handler - which still runs after this one
+        // returns false - never prints or logs the raw (unsanitized) message/file itself.
+        ini_set('display_errors', '0');
+        ini_set('log_errors', '0');
+
         if (!(error_reporting() & $type)) {
+            // The error is suppressed (via @ or error_reporting()); fully handle it as a
+            // no-op so it is neither reported here nor later picked up through
+            // error_get_last() by catchErrors(), matching PHP's normal suppression
+            // semantics.
             return true;
         }
 
-        if (in_array($type, [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR], true)) {
-            return false;
+        if (!in_array($type, [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR], true)) {
+            $deprecated = in_array($type, [E_DEPRECATED, E_USER_DEPRECATED], true);
+            $error = [
+                'type' => $type,
+                'message' => $message,
+                'file' => $file,
+                'line' => $line,
+            ];
+            fwrite(STDERR, $this->formatError($error, false, $deprecated) . PHP_EOL);
         }
 
-        $deprecated = in_array($type, [E_DEPRECATED, E_USER_DEPRECATED], true);
-        $this->managedError = [
-            'type' => $type,
-            'message' => $message,
-            'file' => $file,
-            'line' => $line,
-        ];
-        fwrite(STDERR, $this->formatError($this->managedError, false, $deprecated) . PHP_EOL);
-
-        return true;
+        return false;
     }
 
     /**
@@ -86,9 +104,6 @@ class ErrorHandler extends Singleton {
     public function catchErrors($buffer)
     {
         $error = error_get_last();
-        if ($error === null && $this->delegateFatalErrors) {
-            $error = $this->managedError;
-        }
         if ($error !== null) {
             $fatal = in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR], true);
             if ($fatal && $this->delegateFatalErrors) {

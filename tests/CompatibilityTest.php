@@ -95,6 +95,43 @@ class CompatibilityTest extends TestCase
         }
     }
 
+    public function testTaskClosureReferencingUnqualifiedGlobalClassResolvesWhenLoadedThroughScheduleRunCommand()
+    {
+        // Regression for task closures losing their declared (global)
+        // namespace: a closure literal defined inside a file loaded via
+        // `require` from within ScheduleRunCommand::execute() inherits
+        // that method's class scope. Combined with the broken
+        // {closure}-name check in laravel/serializable-closure on PHP
+        // 8.4+, an unqualified global class reference inside the
+        // closure would otherwise be rewritten to
+        // Crunz\Console\Command\<ClassName> and fail to resolve in the
+        // child process. This must be exercised through the real
+        // ScheduleRunCommand (not a free-function bypass) to catch a
+        // regression in src/Helpers.php's load_task_file() isolation.
+        mkdir($this->directory . '/global-class-tasks');
+        copy(__DIR__ . '/fixtures/GlobalClassReferenceTasks.php', $this->directory . '/global-class-tasks/GlobalClassReferenceTasks.php');
+        $previousTestNow = Carbon::getTestNow();
+        Carbon::setTestNow(Carbon::create(2026, 1, 1, 12, 0, 0));
+        try {
+            $tester = new CommandTester(new ScheduleRunCommand());
+            ob_start();
+            try {
+                $status = $tester->execute([
+                    'source' => $this->directory . '/global-class-tasks',
+                ]);
+                $output = ob_get_contents();
+            } finally {
+                ob_end_clean();
+            }
+            $this->assertSame(0, $status);
+            $this->assertStringContainsString('ok', $output);
+            $this->assertStringNotContainsString('not found', $output);
+            $this->assertStringNotContainsString('ArrayObject', $output);
+        } finally {
+            Carbon::setTestNow($previousTestNow);
+        }
+    }
+
     public function testStartingEventDoesNotDeprecateEnvironmentInheritance()
     {
         $deprecations = [];

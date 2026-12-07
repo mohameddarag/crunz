@@ -48,9 +48,56 @@ class Schedule
             $command .= ' ' . $this->compileParameters($parameters);
         }
 
+        if ($command instanceof \Closure) {
+            $command = $this->detachLeakedCommandScope($command);
+        }
+
         $this->events[] = $event = new Event($this->id(), $command);
 
         return $event;
+    }
+
+    /**
+     * Detach a closure from an accidentally inherited Console\Command scope.
+     *
+     * A task file is loaded via `require` from inside a
+     * Console\Command::execute() method so that the file's top-level code
+     * can read $this->arguments (e.g. db/client_url). A side effect of
+     * PHP's require/include semantics is that any closure literal defined
+     * in that file silently inherits the executing method's $this and
+     * class scope, even though task closures never rely on it (they
+     * capture what they need via `use (...)`).
+     *
+     * This was harmless before PHP 8.4: laravel/serializable-closure only
+     * used the leaked scope's namespace when ReflectionFunction::getName()
+     * returned exactly '{closure}', which anonymous closures always did.
+     * PHP 8.4 changed closures to report a unique name
+     * ('{closure:file:line}'), so that check is never true anymore, and
+     * the library now always substitutes the leaked scope's namespace for
+     * the closure's own (correctly empty/global) namespace. Any
+     * unqualified class reference inside the closure (e.g. an
+     * application model referenced without a leading backslash) is then
+     * rewritten under that scope's namespace and fails to resolve when
+     * unserialized in the child process.
+     *
+     * Only closures whose leaked scope is one of Crunz's own Command
+     * classes are detached; closures deliberately bound to an
+     * application object (e.g. returned from one of its methods) keep
+     * their binding untouched.
+     *
+     * @param  \Closure $command
+     *
+     * @return \Closure
+     */
+    private function detachLeakedCommandScope(\Closure $command)
+    {
+        $scope = (new \ReflectionFunction($command))->getClosureScopeClass();
+
+        if (null === $scope || 0 !== strpos($scope->getName(), 'Crunz\\Console\\Command\\')) {
+            return $command;
+        }
+
+        return \Closure::bind($command, null, null);
     }
 
     /**
